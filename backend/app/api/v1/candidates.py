@@ -4,10 +4,13 @@ Handles candidate applications, listing, updates, and filtering.
 Includes support for file uploads (CVs and Photos) using multipart form data.
 """
 import os
+import re
 import uuid
 import json
+import logging
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query
 from sqlalchemy.orm import Session
+from sqlalchemy import func
 from typing import Optional, List
 from app import models, schemas
 from app.db.database import get_db
@@ -18,24 +21,108 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 import asyncio
 
+logger = logging.getLogger(__name__)
+
+
+def _build_mime_message(to_email: str, subject: str, body: str) -> MIMEMultipart:
+    """Build a plain-text MIME email message."""
+    msg = MIMEMultipart()
+    msg['From'] = settings.FROM_EMAIL
+    msg['To'] = to_email
+    msg['Subject'] = subject
+    msg.attach(MIMEText(body, 'plain'))
+    return msg
+
+
+def _log_fallback_email(to_email: str, subject: str, body: str) -> None:
+    """Print email payload to server console with ASCII-safe encoding when SMTP fails."""
+    safe_subject = subject.encode('ascii', errors='backslashreplace').decode('ascii')
+    safe_body = body.encode('ascii', errors='backslashreplace').decode('ascii')
+    print("\n" + "=" * 80)
+    print("[FALLBACK EMAIL LOG - SMTP FAILED]")
+    print(f"To: {to_email}")
+    print(f"Subject: {safe_subject}")
+    print(f"Body:\n{safe_body}")
+    print("=" * 80 + "\n")
+
+
+def _derive_name_from_email(email: str) -> str:
+    """Derive a human-readable display name from the local part of an email address."""
+    local_part = (email or "").split("@", 1)[0]
+    cleaned = re.sub(r"[._\-+]+", " ", local_part)
+    tokens = []
+    for raw_token in cleaned.split():
+        # Strip trailing digits (e.g. john.doe99 -> john doe), keep token if non-empty
+        stripped = re.sub(r"\d+$", "", raw_token)
+        if stripped:
+            tokens.append(stripped.capitalize())
+    return " ".join(tokens) if tokens else "Candidate"
+
+
+def _personalize_text(text: str, name: str, email: str, position: str) -> str:
+    """Substitute {{name}}, {{email}}, and {{position}} placeholders (and single-brace variants)."""
+    replacements = {
+        "name": name or "Candidate",
+        "email": email or "",
+        "position": position or "the position",
+    }
+
+    def _replace_token(match: re.Match) -> str:
+        key = match.group(1).lower()
+        return replacements.get(key, match.group(0))
+
+    text = re.sub(r"\{\{\s*(name|email|position)\s*\}\}", _replace_token, text, flags=re.IGNORECASE)
+    text = re.sub(r"\{\s*(name|email|position)\s*\}", _replace_token, text, flags=re.IGNORECASE)
+    return text
+
+
 async def send_email_async(to_email: str, subject: str, body: str):
     def _send():
         if not settings.SMTP_HOST or not settings.SMTP_USER or not settings.SMTP_PASSWORD:
             raise ValueError("SMTP credentials not configured in environment.")
-            
-        msg = MIMEMultipart()
-        msg['From'] = settings.FROM_EMAIL
-        msg['To'] = to_email
-        msg['Subject'] = subject
-        msg.attach(MIMEText(body, 'plain'))
-        
+
+        msg = _build_mime_message(to_email, subject, body)
         server = smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT)
         server.starttls()
         server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
         server.send_message(msg)
         server.quit()
-        
+
     await asyncio.to_thread(_send)
+
+
+async def send_bulk_emails_async(messages: List[tuple]) -> List[tuple]:
+    """Send multiple (to_email, subject, body) tuples reusing one SMTP connection when possible."""
+    def _send_all():
+        if not settings.SMTP_HOST or not settings.SMTP_USER or not settings.SMTP_PASSWORD:
+            raise ValueError("SMTP credentials not configured in environment.")
+
+        results = []
+        server = smtplib.SMTP(settings.SMTP_HOST, settings.SMTP_PORT)
+        try:
+            server.starttls()
+            server.login(settings.SMTP_USER, settings.SMTP_PASSWORD)
+            for to_email, subject, body in messages:
+                try:
+                    msg = _build_mime_message(to_email, subject, body)
+                    server.send_message(msg)
+                    results.append(("sent", None))
+                except Exception as exc:
+                    results.append(("failed", str(exc)))
+        finally:
+            try:
+                server.quit()
+            except Exception:
+                pass
+        return results
+
+    try:
+        return await asyncio.to_thread(_send_all)
+    except Exception as exc:
+        logger.warning(f"Bulk SMTP connection failed: {str(exc)}. Falling back to console printing.")
+        for to_email, subject, body in messages:
+            _log_fallback_email(to_email, subject, body)
+        return [("logged_fallback", str(exc)) for _ in messages]
 
 router = APIRouter()
 
@@ -457,6 +544,114 @@ def delete_candidate(
     db.commit()
     return {"detail": "Candidate deleted"}
 
+@router.post("/bulk-send-email", response_model=schemas.BulkEmailResponse)
+async def bulk_send_email(
+    request: schemas.BulkEmailRequest,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_active_user),
+):
+    """
+    Send personalized emails to multiple candidates and/or externally uploaded CSV email recipients.
+    Resolves candidate names from provided names, matching DB candidates, or email addresses.
+    """
+    if not request.recipients:
+        raise HTTPException(status_code=400, detail="At least one recipient is required.")
+    if not request.subject.strip() or not request.body.strip():
+        raise HTTPException(status_code=400, detail="Subject and body cannot be empty.")
+
+    # Deduplicate recipients by normalized email while preserving order
+    unique_recipients = []
+    seen_emails = set()
+    for rec in request.recipients:
+        norm_email = rec.email.strip().lower()
+        if norm_email in seen_emails:
+            continue
+        seen_emails.add(norm_email)
+        unique_recipients.append(rec)
+
+    # Preload matching DB candidates in a single query for name/position resolution & status updates
+    db_candidates_by_email = {}
+    db_candidates_by_id = {}
+    matched_candidates = db.query(models.Candidate).filter(
+        func.lower(models.Candidate.email).in_(list(seen_emails))
+    ).all()
+    for cand in matched_candidates:
+        if cand.email:
+            db_candidates_by_email[cand.email.strip().lower()] = cand
+        db_candidates_by_id[cand.id] = cand
+
+    candidate_ids = [rec.candidate_id for rec in unique_recipients if rec.candidate_id is not None]
+    if candidate_ids:
+        for cand in db.query(models.Candidate).filter(models.Candidate.id.in_(candidate_ids)).all():
+            db_candidates_by_id[cand.id] = cand
+            if cand.email:
+                db_candidates_by_email.setdefault(cand.email.strip().lower(), cand)
+
+    prepared = []
+    for rec in unique_recipients:
+        norm_email = rec.email.strip().lower()
+        cand = db_candidates_by_id.get(rec.candidate_id) if rec.candidate_id else None
+        if not cand:
+            cand = db_candidates_by_email.get(norm_email)
+
+        resolved_name = (rec.name or "").strip()
+        if not resolved_name:
+            resolved_name = cand.full_name if (cand and cand.full_name) else _derive_name_from_email(rec.email)
+
+        resolved_position = (rec.position or "").strip()
+        if not resolved_position:
+            resolved_position = cand.position_applied if (cand and cand.position_applied) else "the position"
+
+        personalized_subject = _personalize_text(request.subject, resolved_name, rec.email, resolved_position)
+        personalized_body = _personalize_text(request.body, resolved_name, rec.email, resolved_position)
+        prepared.append((rec.email, resolved_name, cand, personalized_subject, personalized_body))
+
+    outcomes = await send_bulk_emails_async(
+        [(email, subj, body) for email, _, _, subj, body in prepared]
+    )
+
+    results = []
+    sent_count = 0
+    fallback_count = 0
+    failed_count = 0
+
+    for (email, resolved_name, cand, subj, body), (delivery_status, err_msg) in zip(prepared, outcomes):
+        if delivery_status == "sent":
+            sent_count += 1
+            if cand:
+                if request.interview_date is not None:
+                    cand.interview_date = request.interview_date
+                if request.meeting_link is not None:
+                    cand.meeting_link = request.meeting_link
+                if request.template_type == "HR Round":
+                    cand.status = models.CandidateStatus.EMAIL_SENT_HR
+                elif request.template_type == "Tech Round":
+                    cand.status = models.CandidateStatus.EMAIL_SENT_TECH
+        elif delivery_status == "logged_fallback":
+            fallback_count += 1
+        else:
+            failed_count += 1
+            _log_fallback_email(email, subj, body)
+
+        results.append(schemas.BulkEmailRecipientResult(
+            email=email,
+            name=resolved_name,
+            status=delivery_status,
+            detail=err_msg,
+        ))
+
+    if sent_count > 0:
+        db.commit()
+
+    return schemas.BulkEmailResponse(
+        total=len(results),
+        sent_count=sent_count,
+        fallback_count=fallback_count,
+        failed_count=failed_count,
+        results=results,
+    )
+
+
 @router.post("/{candidate_id}/send-email")
 async def send_email_to_candidate(
     candidate_id: int,
@@ -470,24 +665,13 @@ async def send_email_to_candidate(
     candidate = db.query(models.Candidate).filter(models.Candidate.id == candidate_id).first()
     if not candidate:
         raise HTTPException(status_code=404, detail="Candidate not found")
-        
+
     try:
         await send_email_async(candidate.email, request.subject, request.body)
         email_status = "sent successfully"
     except Exception as e:
-        import logging
-        logging.getLogger(__name__).warning(f"SMTP sending failed: {str(e)}. Falling back to console printing.")
-        
-        # Ensure characters are safe for Windows console CP1252 encoding to avoid UnicodeEncodeError
-        safe_subject = request.subject.encode('ascii', errors='backslashreplace').decode('ascii')
-        safe_body = request.body.encode('ascii', errors='backslashreplace').decode('ascii')
-        
-        print("\n" + "="*80)
-        print(f"[FALLBACK EMAIL LOG - SMTP FAILED]")
-        print(f"To: {candidate.email}")
-        print(f"Subject: {safe_subject}")
-        print(f"Body:\n{safe_body}")
-        print("="*80 + "\n")
+        logger.warning(f"SMTP sending failed: {str(e)}. Falling back to console printing.")
+        _log_fallback_email(candidate.email, request.subject, request.body)
         email_status = "logged to server console (SMTP authentication/sending failed)"
         
     if request.interview_date is not None:

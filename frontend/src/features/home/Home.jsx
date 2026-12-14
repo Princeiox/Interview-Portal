@@ -1,6 +1,6 @@
 import React from 'react';
 import { useNavigate } from 'react-router-dom';
-import { FileText, Users, ClipboardCheck, LogOut, LogIn, BookOpen } from 'lucide-react';
+import { FileText, Users, ClipboardCheck, LogOut, LogIn, BookOpen, Mail } from 'lucide-react';
 import { useAuth } from '@/context/AuthContext';
 import { useToast } from '@/context/ToastContext';
 import ThemeToggle from '@/components/ThemeToggle';
@@ -48,6 +48,14 @@ export default function Home() {
       action: 'Manage Tests',
       path: '/tests',
       visible: user?.role === 'ADMIN' || user?.role === 'HR' || user?.role === 'INTERVIEWER'
+    },
+    {
+      icon: <Mail size={28} />,
+      title: 'Send Mail to Candidates',
+      description: 'Specially built for walk-in interviews & bulk calls — send personalized emails to candidates or upload an external CSV.',
+      action: 'Open Mail Center',
+      path: '/send-mail',
+      visible: true
     }
   ].filter(card => card.visible);
 
