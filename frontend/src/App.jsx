@@ -18,6 +18,7 @@ import CandidateDetail from '@/features/candidates/CandidateDetail';
 import InterviewDashboard from '@/features/interviews/InterviewDashboard';
 import TestModule from '@/features/tests/TestModule';
 import TakeTest from '@/features/tests/TakeTest';
+import SendMail from '@/features/mail/SendMail';
 
 function ProtectedRoute({ children, roles }) {
   const { isAuthenticated, user } = useAuth();
@@ -47,6 +48,9 @@ function App() {
         } />
         <Route path="/tests" element={
           <ProtectedRoute roles={['ADMIN', 'HR', 'INTERVIEWER']}><TestModule /></ProtectedRoute>
+        } />
+        <Route path="/send-mail" element={
+          <ProtectedRoute roles={['ADMIN', 'HR', 'INTERVIEWER']}><SendMail /></ProtectedRoute>
         } />
         <Route path="/take-test/:candidate_test_id" element={<TakeTest />} />
       </Routes>

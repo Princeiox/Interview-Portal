@@ -160,6 +160,41 @@ class EmailSendRequest(BaseModel):
     interview_date: Optional[datetime] = None
     meeting_link: Optional[str] = None
 
+
+class BulkEmailRecipient(BaseModel):
+    """Single recipient entry for bulk email sending."""
+    email: EmailStr
+    name: Optional[str] = None
+    position: Optional[str] = None
+    candidate_id: Optional[int] = None
+
+
+class BulkEmailRequest(BaseModel):
+    """Schema for sending personalized emails to multiple candidates or CSV recipients."""
+    recipients: List[BulkEmailRecipient]
+    subject: str
+    body: str
+    template_type: Optional[str] = None
+    interview_date: Optional[datetime] = None
+    meeting_link: Optional[str] = None
+
+
+class BulkEmailRecipientResult(BaseModel):
+    """Per-recipient delivery outcome."""
+    email: str
+    name: str
+    status: str  # "sent", "logged_fallback", or "failed"
+    detail: Optional[str] = None
+
+
+class BulkEmailResponse(BaseModel):
+    """Summary and per-recipient results of a bulk email send."""
+    total: int
+    sent_count: int
+    fallback_count: int
+    failed_count: int
+    results: List[BulkEmailRecipientResult]
+
 # ── Assessment ────────────────────────────────────────────────────────────
 
 class AssessmentCreate(BaseModel):
